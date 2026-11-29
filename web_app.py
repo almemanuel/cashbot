@@ -44,19 +44,19 @@ DEFAULT_RENDER_URL = "https://cashbot-17wi.onrender.com"
 
 class BackgroundScheduler:
     """
-    Agendador Nativo 24/7 em Background (ciclo de 4h sincronizado à estratégia T11 + Auto Keep-Alive no Render).
+    Agendador Nativo 24/7 em Background (ciclo de 1h sincronizado à estratégia T11 + Auto Keep-Alive no Render).
     """
 
-    def __init__(self, interval_seconds: int = 14400, keepalive_seconds: int = 45):
+    def __init__(self, interval_seconds: int = 3600, keepalive_seconds: int = 45):
         self.interval_seconds = interval_seconds
         self.keepalive_seconds = keepalive_seconds
         self.last_cycle_ts = 0.0
         self.last_ping_ts = 0.0
 
     def start(self) -> None:
-        thread = threading.Thread(target=self._run_loop, daemon=True, name="cashbot-4h-scheduler")
+        thread = threading.Thread(target=self._run_loop, daemon=True, name="cashbot-1h-scheduler")
         thread.start()
-        logger.info("Agendador nativo 4h (T11) + Auto Keep-Alive (45s) iniciado em background.")
+        logger.info("Agendador nativo 1h (T11) + Auto Keep-Alive (45s) iniciado em background.")
 
     def _run_loop(self) -> None:
         time.sleep(10)
@@ -84,10 +84,10 @@ class BackgroundScheduler:
             return
         try:
             self.last_cycle_ts = time.time()
-            logger.info("[SCHEDULER 4H] Disparando ciclo T11 (Tendência 4h) em background...")
+            logger.info("[SCHEDULER 1H] Disparando ciclo T11 (Tendência 1h) em background...")
             TradingEngine().run_cycle(force_opportunity=False, bypass_cooldown=False)
         except Exception as e:
-            logger.error(f"[SCHEDULER 4H] Erro durante ciclo automático: {e}")
+            logger.error(f"[SCHEDULER 1H] Erro durante ciclo automático: {e}")
         finally:
             _CYCLE_LOCK.release()
 

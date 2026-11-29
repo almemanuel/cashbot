@@ -218,8 +218,17 @@ class ExchangeClient:
             logger.warning(f"Falha ao consultar klines 15m em {base_url} para {clean_symbol}: {e}")
             return []
 
+    def fetch_1h_candles(self, symbol: str, limit: int = 150) -> List[Dict[str, float]]:
+        """Busca candles reais de 1h na Binance (base da estratégia T11 adaptada)."""
+        clean_symbol = symbol.replace("/", "").upper()
+        for base_url in BINANCE_PUBLIC_ENDPOINTS:
+            candles = self._try_fetch_klines_interval(base_url, clean_symbol, "1h", limit)
+            if candles:
+                return candles
+        return []
+
     def fetch_4h_candles(self, symbol: str, limit: int = 120) -> List[Dict[str, float]]:
-        """Busca candles reais de 4h na Binance (base da estratégia T11)."""
+        """Busca candles reais de 4h na Binance (mantido para compatibilidade)."""
         clean_symbol = symbol.replace("/", "").upper()
         for base_url in BINANCE_PUBLIC_ENDPOINTS:
             candles = self._try_fetch_klines_interval(base_url, clean_symbol, "4h", limit)
@@ -229,41 +238,41 @@ class ExchangeClient:
 
     def assess_market_regime(self) -> dict:
         """
-        Avalia o regime do mercado via Bitcoin no gráfico de 4h (Estratégia T11):
-        - QUEDA: BTC > 4% abaixo da EMA50 (4h) -> trava geral, 100% em dólar.
-        - ALTA: BTC > EMA50, EMA20 > EMA50 e EMA50 subindo > 1% em 3 dias -> tendência forte.
+        Avalia o regime do mercado via Bitcoin no gráfico de 1h (Estratégia T11):
+        - QUEDA: BTC > 3.5% abaixo da EMA50 (1h) -> trava geral, 100% em dólar.
+        - ALTA: BTC > EMA50, EMA20 > EMA50 e EMA50 subindo > 0.6% em 48h -> tendência forte.
         - LATERAL: mercado sem queda forte -> libera compras apenas para moedas em alta própria confirmada.
         """
         try:
-            candles = self.fetch_4h_candles("BTC/USDT", limit=120)
+            candles = self.fetch_1h_candles("BTC/USDT", limit=150)
             if len(candles) < 70:
-                return self._build_regime("LATERAL", 1.0, 70.0, "Dados insuficientes de BTC 4h; seleção individual ativa.")
+                return self._build_regime("LATERAL", 1.0, 70.0, "Dados insuficientes de BTC 1h; seleção individual ativa.")
             return self._classify_btc_candles(candles)
         except Exception as e:
-            logger.warning(f"Não foi possível avaliar regime do BTC 4h: {e}")
-            return self._build_regime("LATERAL", 1.0, 70.0, "Falha na leitura do BTC 4h; seleção individual ativa.")
+            logger.warning(f"Não foi possível avaliar regime do BTC 1h: {e}")
+            return self._build_regime("LATERAL", 1.0, 70.0, "Falha na leitura do BTC 1h; seleção individual ativa.")
 
     def _classify_btc_candles(self, candles: List[dict]) -> dict:
-        # Usa apenas candles de 4h já fechados (descarta o último candle em formação para evitar pisca-pisca)
+        # Usa apenas candles de 1h já fechados (descarta o último candle em formação para evitar pisca-pisca)
         closed_candles = candles[:-1] if len(candles) > 55 else candles
         closes = [c["close"] for c in closed_candles]
         current = closes[-1]
         ema20 = calculate_ema(closes, 20)[-1]
         ema50_series = calculate_ema(closes, 50)
         ema50 = ema50_series[-1]
-        ema50_3d = ema50_series[-19] if len(ema50_series) >= 19 else ema50
+        ema50_2d = ema50_series[-49] if len(ema50_series) >= 49 else ema50
         dist_ema50 = ((current - ema50) / ema50) * 100.0 if ema50 > 0 else 0.0
-        slope_3d = ((ema50 - ema50_3d) / ema50_3d) * 100.0 if ema50_3d > 0 else 0.0
+        slope_2d = ((ema50 - ema50_2d) / ema50_2d) * 100.0 if ema50_2d > 0 else 0.0
 
-        if current < ema50 * 0.96:
-            reason = f"BTC em queda forte no 4h ({dist_ema50:+.2f}% da EMA50) — trava ativa, 100% em dólar"
+        if current < ema50 * 0.965:
+            reason = f"BTC em queda forte no 1h ({dist_ema50:+.2f}% da EMA50) — trava ativa, 100% em dólar"
             return self._build_regime("QUEDA", 0.0, 100.0, reason)
 
-        if current > ema50 and ema20 > ema50 and ema50 > ema50_3d * 1.01:
-            reason = f"BTC em alta confirmada no 4h ({dist_ema50:+.2f}% da EMA50, EMA50 3d: {slope_3d:+.2f}%)"
+        if current > ema50 and ema20 > ema50 and ema50 > ema50_2d * 1.006:
+            reason = f"BTC em alta confirmada no 1h ({dist_ema50:+.2f}% da EMA50, EMA50 48h: {slope_2d:+.2f}%)"
             return self._build_regime("ALTA", 1.0, 70.0, reason)
 
-        reason = f"BTC lateral no 4h ({dist_ema50:+.2f}% da EMA50) — comprando apenas moedas em alta própria"
+        reason = f"BTC lateral no 1h ({dist_ema50:+.2f}% da EMA50) — comprando apenas moedas em alta própria"
         return self._build_regime("LATERAL", 1.0, 70.0, reason)
 
     def _build_regime(self, regime: str, capital_pct: float, min_score: float, reason: str) -> dict:

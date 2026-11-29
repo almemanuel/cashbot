@@ -30,9 +30,9 @@ T11_UNIVERSE = [
     "UNI/USDT", "DOGE/USDT", "ETH/USDT", "SUI/USDT",
 ]
 T11_MAX_SLOTS = 9
-T11_SCAN_TOP_LIQUID = 20
-T11_MIN_VOLUME_USD = 15_000_000.0
-T11_CALM_ATR4H_PCT = 3.0
+T11_SCAN_TOP_LIQUID = 35
+T11_MIN_VOLUME_USD = 10_000_000.0
+T11_CALM_ATR_PCT = 2.0
 T11_MIN_SAFETY_WEIGHT = 0.45
 
 logging.basicConfig(
@@ -86,14 +86,14 @@ class TradingEngine:
 
     def run_cycle(self, force_opportunity: bool = False, bypass_cooldown: bool = False) -> None:
         """
-        Executa um ciclo da Estratégia T11 (Tendência 4h por Moeda + Trava de Queda do BTC, sem IA):
-        - Avalia o regime do BTC no 4h (ALTA / LATERAL / QUEDA) e notifica apenas na virada de cenário.
-        - Em QUEDA (BTC < EMA50 * 0.96): zera posições e mantém 100% em dólar.
-        - Em ALTA ou LATERAL: checa moeda por moeda (universo de 9 moedas líquidas), aloca ~1/9 em cada
-          moeda com tendência confirmada (close > EMA50, EMA20 > EMA50, EMA50 subindo > 1% em 3d)
+        Executa um ciclo da Estratégia T11 (Tendência 1h por Moeda + Trava de Queda do BTC, sem IA):
+        - Avalia o regime do BTC no 1h (ALTA / LATERAL / QUEDA) e notifica apenas na virada de cenário.
+        - Em QUEDA (BTC < EMA50 * 0.965): zera posições e mantém 100% em dólar.
+        - Em ALTA ou LATERAL: checa moeda por moeda (Top 35 mais líquidas), aloca em cada
+          moeda com tendência confirmada (close > EMA50, EMA20 > EMA50, EMA50 subindo)
           e segura enquanto close > EMA50 * 0.99 e EMA20 > EMA50.
         """
-        logger.info("=== INICIANDO CICLO QUANTITATIVO T11 (TENDÊNCIA 4H SEM IA) ===")
+        logger.info("=== INICIANDO CICLO QUANTITATIVO T11 (TENDÊNCIA 1H SEM IA) ===")
         if self._is_duplicate_scheduled_cycle(force_opportunity, bypass_cooldown):
             return
 
@@ -105,7 +105,7 @@ class TradingEngine:
 
         regime = self.exchange.assess_market_regime()
         btc_regime = str(regime["regime"])
-        logger.info(f"📊 Regime T11 (BTC 4h): {btc_regime} | {regime['reason']}")
+        logger.info(f"📊 Regime T11 (BTC 1h): {btc_regime} | {regime['reason']}")
         self._notify_regime_change_if_needed(btc_regime, str(regime["reason"]))
 
         open_trades = self.db.get_open_trades()
@@ -152,9 +152,9 @@ class TradingEngine:
         return results
 
     def _evaluate_single_t11_coin(self, symbol: str) -> Dict[str, Any]:
-        candles = self.exchange.fetch_4h_candles(symbol, limit=120)
+        candles = self.exchange.fetch_1h_candles(symbol, limit=150)
         if len(candles) < 70:
-            return self._build_t11_eval(symbol, 0.0, 0.0, 0.0, False, False, 0.0, "Dados 4h insuficientes.", 1.0)
+            return self._build_t11_eval(symbol, 0.0, 0.0, 0.0, False, False, 0.0, "Dados 1h insuficientes.", 1.0)
         live_price = float(candles[-1]["close"])
         closed_candles = candles[:-1]
         closed_closes = [c["close"] for c in closed_candles]
@@ -162,32 +162,32 @@ class TradingEngine:
         ema20 = calculate_ema(closed_closes, 20)[-1]
         ema50_series = calculate_ema(closed_closes, 50)
         ema50 = ema50_series[-1]
-        ema50_3d = ema50_series[-19] if len(ema50_series) >= 19 else ema50
-        atr_4h = calculate_atr(closed_candles, 14)
-        atr_pct = (atr_4h / signal_price) * 100.0 if signal_price > 0 else T11_CALM_ATR4H_PCT
-        safety_weight = 1.0 if atr_pct <= T11_CALM_ATR4H_PCT else max(
-            T11_MIN_SAFETY_WEIGHT, round(T11_CALM_ATR4H_PCT / atr_pct, 2)
+        ema50_ref = ema50_series[-49] if len(ema50_series) >= 49 else ema50
+        atr_1h = calculate_atr(closed_candles, 14)
+        atr_pct = (atr_1h / signal_price) * 100.0 if signal_price > 0 else T11_CALM_ATR_PCT
+        safety_weight = 1.0 if atr_pct <= T11_CALM_ATR_PCT else max(
+            T11_MIN_SAFETY_WEIGHT, round(T11_CALM_ATR_PCT / atr_pct, 2)
         )
 
         entry_ok = (
             signal_price > ema50
-            and signal_price <= ema50 * 1.06
+            and signal_price <= ema50 * 1.085
             and ema20 > ema50
-            and ema50 > ema50_3d * 1.01
+            and ema50 > ema50_ref * 1.006
         )
         hold_ok = signal_price > ema50 * 0.99 and ema20 > ema50
-        slope_pct = ((ema50 - ema50_3d) / ema50_3d) * 100.0 if ema50_3d > 0 else 0.0
+        slope_pct = ((ema50 - ema50_ref) / ema50_ref) * 100.0 if ema50_ref > 0 else 0.0
         dist_pct = ((signal_price - ema50) / ema50) * 100.0 if ema50 > 0 else 0.0
-        score = min(100.0, max(0.0, 50.0 + dist_pct * 5.0 + slope_pct * 10.0))
-        stretched = signal_price > ema50 * 1.06 and ema20 > ema50 and ema50 > ema50_3d * 1.01
+        score = min(100.0, max(0.0, 50.0 + dist_pct * 4.0 + slope_pct * 8.0))
+        stretched = signal_price > ema50 * 1.085 and ema20 > ema50 and ema50 > ema50_ref * 1.006
         status_txt = (
-            "Tendência 4h confirmada (Compra)" if entry_ok
-            else ("Esticada acima de +6% da EMA50 (Aguardar recuo)" if stretched
-                  else ("Tendência 4h ativa (Segurar)" if hold_ok else "Sem tendência de alta no 4h"))
+            "Tendência 1h confirmada (Compra)" if entry_ok
+            else ("Esticada acima de +8.5% da EMA50 (Aguardar recuo)" if stretched
+                  else ("Tendência 1h ativa (Segurar)" if hold_ok else "Sem tendência de alta no 1h"))
         )
         reason = (
-            f"{status_txt} | Fechamento 4h vs EMA50: {dist_pct:+.2f}% | "
-            f"EMA50 3d: {slope_pct:+.2f}% | ATR 4h: {atr_pct:.2f}% (peso {int(safety_weight * 100)}%)"
+            f"{status_txt} | Fechamento 1h vs EMA50: {dist_pct:+.2f}% | "
+            f"EMA50 48h: {slope_pct:+.2f}% | ATR 1h: {atr_pct:.2f}% (peso {int(safety_weight * 100)}%)"
         )
         return self._build_t11_eval(
             symbol, live_price, ema20, ema50, entry_ok, hold_ok, round(score, 2), reason, safety_weight
@@ -252,13 +252,13 @@ class TradingEngine:
         if btc_regime == "QUEDA":
             ledger = self.db.get_ledger()
             status = "CLOSED_TP" if exit_price >= float(trade["entry_price"]) else "CLOSED_SL"
-            self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="BTC_QUEDA_4H")
+            self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="BTC_QUEDA_1H")
             return
 
         if info and not info["hold_valid"]:
             ledger = self.db.get_ledger()
             status = "CLOSED_TP" if exit_price >= float(trade["entry_price"]) else "CLOSED_SL"
-            self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="TREND_4H_EXIT")
+            self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="TREND_1H_EXIT")
             return
 
         if info and info["ema50"] > 0:
@@ -274,7 +274,7 @@ class TradingEngine:
         regime_reason: str
     ) -> None:
         if btc_regime == "QUEDA":
-            logger.info("🛡️ Cenário QUEDA no BTC 4h: nenhuma compra aberta. Capital 100% em dólar.")
+            logger.info("🛡️ Cenário QUEDA no BTC 1h: nenhuma compra aberta. Capital 100% em dólar.")
             return
 
         open_symbols = {str(t["symbol"]) for t in open_trades}
@@ -337,7 +337,7 @@ class TradingEngine:
             tp_price=take_profit,
             is_simulated=self.exchange.simulation_mode,
             tech_reason=info["reason"],
-            sent_reason="Estratégia T11 (Tendência 4h pura, sem IA).",
+            sent_reason="Estratégia T11 (Tendência 1h pura, sem IA).",
             prev_portfolio_total=total_portfolio,
             current_portfolio_total=total_portfolio,
             invested_total=invested_usd,
@@ -349,9 +349,9 @@ class TradingEngine:
     def _is_duplicate_scheduled_cycle(self, force_opportunity: bool, bypass_cooldown: bool) -> bool:
         if force_opportunity or bypass_cooldown:
             return False
-        if not self.db.has_recent_consensus(minutes=210):
+        if not self.db.has_recent_consensus(minutes=50):
             return False
-        logger.info("Ciclo automático 4h já executado há menos de 3h30 por outra instância. Pulando duplicata.")
+        logger.info("Ciclo automático 1h já executado há menos de 50 min por outra instância. Pulando duplicata.")
         return True
 
     def _try_rotate_stagnant_position(

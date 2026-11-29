@@ -2,8 +2,8 @@ name: CashBot Trading Engine
 
 on:
   schedule:
-    # Executa logo após o fechamento de cada candle de 4h (estratégia T11)
-    - cron: '5 */4 * * *'
+    # Executa logo após o fechamento de cada candle de 1h (estratégia T11 adaptada 1h)
+    - cron: '5 * * * *'
   workflow_dispatch:
     inputs:
       force_simulation:
