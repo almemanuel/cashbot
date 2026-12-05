@@ -327,7 +327,7 @@ class TelegramNotifier:
         meta = {
             "ALTA": ("🟢", "Cenário de ALTA Confirmada", "Robô liberado para comprar moedas em tendência de alta no 1h."),
             "LATERAL": ("🟡", "Cenário LATERAL (Seletivo)", "Robô mantém dólar parado e só compra moedas que estiverem em alta própria confirmada."),
-            "QUEDA": ("🔴", "Cenário de QUEDA (Proteção Total)", "Trava ativada: zerando posições e mantendo 100% do capital protegido em dólar."),
+            "QUEDA": ("🔴", "Cenário de QUEDA (Modo Defensivo)", "Proteção ativa: fechando moedas fracas e liberando até 3 slots reduzidos (60%) apenas para outliers em alta própria forte."),
         }
         icon, title, action_desc = meta.get(new_regime, ("🧭", f"Cenário: {new_regime}", "Monitorando tendência de 1h."))
         prev_line = f"🔄 <b>Mudança:</b> {prev_regime} → <b>{new_regime}</b>\n" if prev_regime else ""

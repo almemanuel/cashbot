@@ -237,7 +237,7 @@ function renderData(data) {
     const reg = data.market_regime;
     const pctLabel = Math.round(Number(reg.capital_pct || 0) * 100);
     const modeMap = {
-      QUEDA: { text: 'QUEDA • 100% em Dólar', cls: 'text-sm font-extrabold text-rose-400' },
+      QUEDA: { text: 'QUEDA • Defensivo (Outliers)', cls: 'text-sm font-extrabold text-rose-400' },
       LATERAL: { text: 'LATERAL • Seleção 1h', cls: 'text-sm font-extrabold text-amber-400' },
       ALTA: { text: 'ALTA • Tendência 1h', cls: 'text-sm font-extrabold text-emerald-400' },
       CRASH: { text: 'CRASH • Pausado (0%)', cls: 'text-sm font-extrabold text-rose-400' },

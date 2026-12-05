@@ -35,6 +35,10 @@ T11_MIN_VOLUME_USD = 10_000_000.0
 T11_CALM_ATR_PCT = 2.0
 T11_MIN_SAFETY_WEIGHT = 0.45
 T11_HARD_SL_PCT = 8.0
+T11_BEAR_HARD_SL_PCT = 6.0
+T11_BEAR_MAX_SLOTS = 3
+T11_BEAR_SLOT_MULTIPLIER = 0.60
+T11_BEAR_MIN_SLOPE_PCT = 1.0
 T11_TRAIL_TRIGGER_PCT = 12.0
 T11_TRAIL_DIST_PCT = 7.0
 T11_TP_PCT = 60.0
@@ -194,7 +198,7 @@ class TradingEngine:
             f"EMA50 48h: {slope_pct:+.2f}% | ATR 1h: {atr_pct:.2f}% (peso {int(safety_weight * 100)}%)"
         )
         return self._build_t11_eval(
-            symbol, live_price, ema20, ema50, entry_ok, hold_ok, round(score, 2), reason, safety_weight
+            symbol, live_price, ema20, ema50, entry_ok, hold_ok, round(score, 2), reason, safety_weight, slope_pct
         )
 
     @staticmethod
@@ -207,7 +211,8 @@ class TradingEngine:
         hold_ok: bool,
         score: float,
         reason: str,
-        safety_weight: float = 1.0
+        safety_weight: float = 1.0,
+        slope_pct: float = 0.0
     ) -> Dict[str, Any]:
         return {
             "symbol": symbol,
@@ -219,6 +224,7 @@ class TradingEngine:
             "score": score,
             "reason": reason,
             "safety_weight": safety_weight,
+            "slope_pct": slope_pct,
         }
 
     def _save_t11_consensus_snapshot(self, assessments: Dict[str, Dict[str, Any]]) -> None:
@@ -262,7 +268,7 @@ class TradingEngine:
         if self._settle_if_t11_trigger_hit(trade, entry_price, current_sl, current_tp, exit_price, price_range):
             return
 
-        if btc_regime == "QUEDA":
+        if btc_regime == "QUEDA" and (not info or not info["hold_valid"]):
             ledger = self.db.get_ledger()
             status = "CLOSED_TP" if exit_price >= entry_price else "CLOSED_SL"
             self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="BTC_QUEDA_1H")
@@ -274,7 +280,7 @@ class TradingEngine:
             self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="TREND_1H_EXIT")
             return
 
-        self._ratchet_t11_stop_loss(trade, entry_price, current_sl, current_tp, exit_price, price_range, info)
+        self._ratchet_t11_stop_loss(trade, entry_price, current_sl, current_tp, exit_price, price_range, info, btc_regime)
 
     @staticmethod
     def _t11_lookback_minutes(trade: Dict[str, Any]) -> int:
@@ -321,9 +327,11 @@ class TradingEngine:
         current_tp: float,
         current_price: float,
         price_range: Dict[str, float],
-        info: Optional[Dict[str, Any]]
+        info: Optional[Dict[str, Any]],
+        btc_regime: str = "LATERAL"
     ) -> None:
-        hard_floor = entry_price * (1.0 - T11_HARD_SL_PCT / 100.0)
+        sl_pct = T11_BEAR_HARD_SL_PCT if btc_regime == "QUEDA" else T11_HARD_SL_PCT
+        hard_floor = entry_price * (1.0 - sl_pct / 100.0)
         ema_floor = float(info["ema50"]) * 0.99 if (info and info.get("ema50", 0) > 0) else 0.0
         peak_high = max(float(price_range.get("high", current_price)), current_price)
         gain_pct = ((peak_high - entry_price) / entry_price) * 100.0 if entry_price > 0 else 0.0
@@ -349,23 +357,30 @@ class TradingEngine:
         btc_regime: str,
         regime_reason: str
     ) -> None:
-        if btc_regime == "QUEDA":
-            logger.info("🛡️ Cenário QUEDA no BTC 1h: nenhuma compra aberta. Capital 100% em dólar.")
-            return
+        is_bear = btc_regime == "QUEDA"
+        max_slots = T11_BEAR_MAX_SLOTS if is_bear else T11_MAX_SLOTS
+        slot_mult = T11_BEAR_SLOT_MULTIPLIER if is_bear else 1.0
 
         open_symbols = {str(t["symbol"]) for t in open_trades}
-        available_slots = max(0, T11_MAX_SLOTS - len(open_symbols))
+        available_slots = max(0, max_slots - len(open_symbols))
         if available_slots <= 0:
+            if is_bear:
+                logger.info(f"🛡️ Cenário QUEDA: {len(open_symbols)}/{max_slots} slots defensivos de outliers já ocupados.")
             return
 
         locked_usd = sum(float(t["entry_price"]) * float(t["quantity"]) for t in open_trades)
         free_cash = max(0.0, float(ledger["trading_balance"]) - locked_usd)
-        slot_target = round(float(ledger["trading_balance"]) / T11_MAX_SLOTS, 2)
+        slot_target = round((float(ledger["trading_balance"]) / T11_MAX_SLOTS) * slot_mult, 2)
 
         candidates = [
             info for sym, info in assessments.items()
-            if info["entry_confirmed"] and sym not in open_symbols
+            if info["entry_confirmed"]
+            and sym not in open_symbols
+            and (not is_bear or float(info.get("slope_pct", 0.0)) >= T11_BEAR_MIN_SLOPE_PCT)
         ]
+        if is_bear and not candidates:
+            logger.info("🛡️ Cenário QUEDA no BTC 1h: nenhum outlier forte (EMA50 48h >= +1%) encontrado. Caixa protegido em dólar.")
+            return
         ranked = sorted(
             candidates,
             key=lambda item: float(item["score"]) * float(item.get("safety_weight", 1.0)),
@@ -377,13 +392,14 @@ class TradingEngine:
             alloc_usd = min(free_cash, weighted_slot)
             if alloc_usd < 10.0:
                 continue
-            self._execute_t11_buy(info, alloc_usd, regime_reason)
+            self._execute_t11_buy(info, alloc_usd, regime_reason, is_bear=is_bear)
             free_cash = max(0.0, free_cash - alloc_usd)
 
-    def _execute_t11_buy(self, info: Dict[str, Any], alloc_usd: float, regime_reason: str) -> None:
+    def _execute_t11_buy(self, info: Dict[str, Any], alloc_usd: float, regime_reason: str, is_bear: bool = False) -> None:
         symbol = info["symbol"]
         entry_price = float(info["price"])
-        hard_sl = entry_price * (1.0 - T11_HARD_SL_PCT / 100.0)
+        sl_pct = T11_BEAR_HARD_SL_PCT if is_bear else T11_HARD_SL_PCT
+        hard_sl = entry_price * (1.0 - sl_pct / 100.0)
         stop_loss = _round_price_dynamic(max(float(info["ema50"]) * 0.99, hard_sl))
         take_profit = _round_price_dynamic(entry_price * (1.0 + T11_TP_PCT / 100.0))
         qty = self.risk_agent.calculate_position_size(alloc_usd, entry_price, 0.0)
