@@ -34,6 +34,10 @@ T11_SCAN_TOP_LIQUID = 35
 T11_MIN_VOLUME_USD = 10_000_000.0
 T11_CALM_ATR_PCT = 2.0
 T11_MIN_SAFETY_WEIGHT = 0.45
+T11_HARD_SL_PCT = 8.0
+T11_TRAIL_TRIGGER_PCT = 12.0
+T11_TRAIL_DIST_PCT = 7.0
+T11_TP_PCT = 60.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -247,23 +251,95 @@ class TradingEngine:
         btc_regime: str
     ) -> None:
         symbol = str(trade["symbol"])
+        entry_price = float(trade["entry_price"])
+        current_sl = float(trade["stop_loss"] or 0.0)
+        current_tp = float(trade["take_profit"] or (entry_price * (1.0 + T11_TP_PCT / 100.0)))
         info = assessments.get(symbol)
-        exit_price = info["price"] if (info and info["price"] > 0) else self.exchange.fetch_current_price(symbol, float(trade["entry_price"]))
+        exit_price = info["price"] if (info and info["price"] > 0) else self.exchange.fetch_current_price(symbol, entry_price)
+
+        lookback_min = self._t11_lookback_minutes(trade)
+        price_range = self.exchange.fetch_recent_range(symbol, lookback_min, exit_price)
+        if self._settle_if_t11_trigger_hit(trade, entry_price, current_sl, current_tp, exit_price, price_range):
+            return
+
         if btc_regime == "QUEDA":
             ledger = self.db.get_ledger()
-            status = "CLOSED_TP" if exit_price >= float(trade["entry_price"]) else "CLOSED_SL"
+            status = "CLOSED_TP" if exit_price >= entry_price else "CLOSED_SL"
             self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="BTC_QUEDA_1H")
             return
 
         if info and not info["hold_valid"]:
             ledger = self.db.get_ledger()
-            status = "CLOSED_TP" if exit_price >= float(trade["entry_price"]) else "CLOSED_SL"
+            status = "CLOSED_TP" if exit_price >= entry_price else "CLOSED_SL"
             self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="TREND_1H_EXIT")
             return
 
-        if info and info["ema50"] > 0:
-            new_floor = _round_price_dynamic(info["ema50"] * 0.99)
-            self.db.update_trade_stop_loss(int(trade["id"]), new_floor)
+        self._ratchet_t11_stop_loss(trade, entry_price, current_sl, current_tp, exit_price, price_range, info)
+
+    @staticmethod
+    def _t11_lookback_minutes(trade: Dict[str, Any]) -> int:
+        created_raw = trade.get("created_at")
+        if not created_raw:
+            return 60
+        try:
+            created_dt = created_raw if isinstance(created_raw, datetime) else datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            elapsed = int((datetime.now(timezone.utc) - created_dt).total_seconds() // 60)
+            return max(1, min(60, elapsed))
+        except Exception:
+            return 60
+
+    def _settle_if_t11_trigger_hit(
+        self,
+        trade: Dict[str, Any],
+        entry_price: float,
+        current_sl: float,
+        current_tp: float,
+        current_price: float,
+        price_range: Dict[str, float]
+    ) -> bool:
+        trig = self.exchange._evaluate_price_triggers(current_price, current_sl, current_tp, price_range)
+        if trig["status"] == "OPEN_OCO":
+            return False
+        fill_price = float(trig["exit_price"])
+        ledger = self.db.get_ledger()
+        if trig["status"] == "CLOSED_TP":
+            self._settle_closed_position(trade, "CLOSED_TP", fill_price, ledger, outcome_reason="TAKE_PROFIT_1H")
+            return True
+        is_profit_trail = fill_price >= entry_price
+        status = "CLOSED_TP" if is_profit_trail else "CLOSED_SL"
+        reason = "TRAILING_1H_PROFIT" if is_profit_trail else "STOP_LOSS_1H"
+        self._settle_closed_position(trade, status, fill_price, ledger, outcome_reason=reason)
+        return True
+
+    def _ratchet_t11_stop_loss(
+        self,
+        trade: Dict[str, Any],
+        entry_price: float,
+        current_sl: float,
+        current_tp: float,
+        current_price: float,
+        price_range: Dict[str, float],
+        info: Optional[Dict[str, Any]]
+    ) -> None:
+        hard_floor = entry_price * (1.0 - T11_HARD_SL_PCT / 100.0)
+        ema_floor = float(info["ema50"]) * 0.99 if (info and info.get("ema50", 0) > 0) else 0.0
+        peak_high = max(float(price_range.get("high", current_price)), current_price)
+        gain_pct = ((peak_high - entry_price) / entry_price) * 100.0 if entry_price > 0 else 0.0
+        trail_floor = peak_high * (1.0 - T11_TRAIL_DIST_PCT / 100.0) if gain_pct >= T11_TRAIL_TRIGGER_PCT else 0.0
+
+        candidate = max(current_sl, hard_floor, ema_floor, trail_floor)
+        max_safe_stop = current_price * 0.995
+        new_sl = _round_price_dynamic(min(candidate, max_safe_stop))
+        if new_sl <= current_sl:
+            return
+        self.db.update_trade_stop_loss(int(trade["id"]), new_sl)
+        self._sync_protection_orders(trade, new_sl, current_tp)
+        logger.info(
+            f"🔒 Stop T11 elevado em {trade['symbol']}: ${current_sl} → ${new_sl} "
+            f"(máxima 1h: ${peak_high:.6f}, ganho máx: {gain_pct:+.2f}%)"
+        )
 
     def _open_t11_positions(
         self,
@@ -307,8 +383,9 @@ class TradingEngine:
     def _execute_t11_buy(self, info: Dict[str, Any], alloc_usd: float, regime_reason: str) -> None:
         symbol = info["symbol"]
         entry_price = float(info["price"])
-        stop_loss = _round_price_dynamic(float(info["ema50"]) * 0.99)
-        take_profit = _round_price_dynamic(entry_price * 1.25)
+        hard_sl = entry_price * (1.0 - T11_HARD_SL_PCT / 100.0)
+        stop_loss = _round_price_dynamic(max(float(info["ema50"]) * 0.99, hard_sl))
+        take_profit = _round_price_dynamic(entry_price * (1.0 + T11_TP_PCT / 100.0))
         qty = self.risk_agent.calculate_position_size(alloc_usd, entry_price, 0.0)
         if qty <= 0:
             return
