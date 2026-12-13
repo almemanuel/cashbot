@@ -238,8 +238,8 @@ function renderData(data) {
     const pctLabel = Math.round(Number(reg.capital_pct || 0) * 100);
     const modeMap = {
       QUEDA: { text: 'QUEDA • Defensivo (Outliers)', cls: 'text-sm font-extrabold text-rose-400' },
-      LATERAL: { text: 'LATERAL • Seleção 1h', cls: 'text-sm font-extrabold text-amber-400' },
-      ALTA: { text: 'ALTA • Tendência 1h', cls: 'text-sm font-extrabold text-emerald-400' },
+      LATERAL: { text: 'LATERAL • MTF 4h+1h', cls: 'text-sm font-extrabold text-amber-400' },
+      ALTA: { text: 'ALTA • MTF 4h+1h', cls: 'text-sm font-extrabold text-emerald-400' },
       CRASH: { text: 'CRASH • Pausado (0%)', cls: 'text-sm font-extrabold text-rose-400' },
       DEFENSIVO: { text: `DEFENSIVO • ${pctLabel}% caixa`, cls: 'text-sm font-extrabold text-amber-400' },
       FAVORAVEL: { text: `FAVORÁVEL • ${pctLabel}% caixa`, cls: 'text-sm font-extrabold text-emerald-400' },

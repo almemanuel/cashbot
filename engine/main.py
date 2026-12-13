@@ -22,26 +22,32 @@ from database import Database
 from exchange import ExchangeClient
 from agents.technical import TechnicalAgent
 from agents.sentiment import SentimentAgent
-from agents.risk import RiskAgent, calculate_ema, calculate_atr
+from agents.risk import RiskAgent, calculate_ema, calculate_atr, calculate_rsi
 from notifier import TelegramNotifier
 
 T11_UNIVERSE = [
     "SOL/USDT", "NEAR/USDT", "XRP/USDT", "ZEC/USDT", "BNB/USDT",
     "UNI/USDT", "DOGE/USDT", "ETH/USDT", "SUI/USDT",
 ]
-T11_MAX_SLOTS = 9
-T11_SCAN_TOP_LIQUID = 35
-T11_MIN_VOLUME_USD = 10_000_000.0
+T11_MAX_SLOTS = 5
+T11_SCAN_TOP_LIQUID = 25
+T11_MIN_VOLUME_USD = 20_000_000.0
 T11_CALM_ATR_PCT = 2.0
 T11_MIN_SAFETY_WEIGHT = 0.45
-T11_HARD_SL_PCT = 8.0
+T11_MAX_DIST_PCT = 6.5
+T11_MIN_SLOPE_PCT = 1.0
+T11_MAX_RSI_1H = 70.0
+T11_MIN_SL_PCT = 4.5
+T11_HARD_SL_PCT = 7.0
 T11_BEAR_HARD_SL_PCT = 6.0
-T11_BEAR_MAX_SLOTS = 3
+T11_BEAR_MAX_SLOTS = 2
 T11_BEAR_SLOT_MULTIPLIER = 0.60
-T11_BEAR_MIN_SLOPE_PCT = 1.0
-T11_TRAIL_TRIGGER_PCT = 12.0
-T11_TRAIL_DIST_PCT = 7.0
+T11_BEAR_MIN_SLOPE_PCT = 1.5
+T11_TRAIL_TRIGGER_PCT = 9.0
+T11_TRAIL_DIST_PCT = 4.5
 T11_TP_PCT = 60.0
+T11_LOSS_COOLDOWN_MINUTES = 720
+T11_RECENT_CLOSE_COOLDOWN_MINUTES = 120
 
 logging.basicConfig(
     level=logging.INFO,
@@ -161,8 +167,9 @@ class TradingEngine:
 
     def _evaluate_single_t11_coin(self, symbol: str) -> Dict[str, Any]:
         candles = self.exchange.fetch_1h_candles(symbol, limit=150)
-        if len(candles) < 70:
-            return self._build_t11_eval(symbol, 0.0, 0.0, 0.0, False, False, 0.0, "Dados 1h insuficientes.", 1.0)
+        candles_4h = self.exchange.fetch_4h_candles(symbol, limit=90)
+        if len(candles) < 70 or len(candles_4h) < 65:
+            return self._build_t11_eval(symbol, 0.0, 0.0, 0.0, False, False, 0.0, "Dados 1h/4h insuficientes.", 1.0)
         live_price = float(candles[-1]["close"])
         closed_candles = candles[:-1]
         closed_closes = [c["close"] for c in closed_candles]
@@ -171,34 +178,45 @@ class TradingEngine:
         ema50_series = calculate_ema(closed_closes, 50)
         ema50 = ema50_series[-1]
         ema50_ref = ema50_series[-49] if len(ema50_series) >= 49 else ema50
+        rsi_1h = calculate_rsi(closed_closes, 14)
         atr_1h = calculate_atr(closed_candles, 14)
         atr_pct = (atr_1h / signal_price) * 100.0 if signal_price > 0 else T11_CALM_ATR_PCT
         safety_weight = 1.0 if atr_pct <= T11_CALM_ATR_PCT else max(
             T11_MIN_SAFETY_WEIGHT, round(T11_CALM_ATR_PCT / atr_pct, 2)
         )
 
-        entry_ok = (
-            signal_price > ema50
-            and signal_price <= ema50 * 1.085
-            and ema20 > ema50
-            and ema50 > ema50_ref * 1.006
-        )
-        hold_ok = signal_price > ema50 * 0.99 and ema20 > ema50
+        closed_4h = [c["close"] for c in candles_4h[:-1]]
+        c4_price = closed_4h[-1]
+        ema20_4h = calculate_ema(closed_4h, 20)[-1]
+        ema50_4h_series = calculate_ema(closed_4h, 50)
+        ema50_4h = ema50_4h_series[-1]
+        ema50_4h_2d = ema50_4h_series[-13] if len(ema50_4h_series) >= 13 else ema50_4h
+        trend_4h_up = c4_price > ema50_4h and ema20_4h > ema50_4h and ema50_4h >= ema50_4h_2d
+        hold_ok = c4_price > ema50_4h * 0.99 and ema20_4h > ema50_4h
+
         slope_pct = ((ema50 - ema50_ref) / ema50_ref) * 100.0 if ema50_ref > 0 else 0.0
         dist_pct = ((signal_price - ema50) / ema50) * 100.0 if ema50 > 0 else 0.0
+        entry_ok = (
+            trend_4h_up
+            and signal_price > ema50
+            and dist_pct <= T11_MAX_DIST_PCT
+            and ema20 > ema50
+            and slope_pct >= T11_MIN_SLOPE_PCT
+            and rsi_1h <= T11_MAX_RSI_1H
+        )
         score = min(100.0, max(0.0, 50.0 + dist_pct * 4.0 + slope_pct * 8.0))
-        stretched = signal_price > ema50 * 1.085 and ema20 > ema50 and ema50 > ema50_ref * 1.006
+        stretched = trend_4h_up and (dist_pct > T11_MAX_DIST_PCT or rsi_1h > T11_MAX_RSI_1H) and ema20 > ema50
         status_txt = (
-            "Tendência 1h confirmada (Compra)" if entry_ok
-            else ("Esticada acima de +8.5% da EMA50 (Aguardar recuo)" if stretched
-                  else ("Tendência 1h ativa (Segurar)" if hold_ok else "Sem tendência de alta no 1h"))
+            "MTF 4h+1h confirmada (Compra)" if entry_ok
+            else ("Esticada/Sobrecomprada (Aguardar recuo)" if stretched
+                  else ("Tendência 4h ativa (Segurar)" if hold_ok else "Sem tendência alinhada 4h+1h"))
         )
         reason = (
-            f"{status_txt} | Fechamento 1h vs EMA50: {dist_pct:+.2f}% | "
-            f"EMA50 48h: {slope_pct:+.2f}% | ATR 1h: {atr_pct:.2f}% (peso {int(safety_weight * 100)}%)"
+            f"{status_txt} | 1h vs EMA50: {dist_pct:+.2f}% | "
+            f"EMA50 48h: {slope_pct:+.2f}% | RSI 1h: {rsi_1h:.1f} | ATR 1h: {atr_pct:.2f}% (peso {int(safety_weight * 100)}%)"
         )
         return self._build_t11_eval(
-            symbol, live_price, ema20, ema50, entry_ok, hold_ok, round(score, 2), reason, safety_weight, slope_pct
+            symbol, live_price, ema20, ema50, entry_ok, hold_ok, round(score, 2), reason, safety_weight, slope_pct, atr_pct
         )
 
     @staticmethod
@@ -212,7 +230,8 @@ class TradingEngine:
         score: float,
         reason: str,
         safety_weight: float = 1.0,
-        slope_pct: float = 0.0
+        slope_pct: float = 0.0,
+        atr_pct: float = 2.0
     ) -> Dict[str, Any]:
         return {
             "symbol": symbol,
@@ -225,6 +244,7 @@ class TradingEngine:
             "reason": reason,
             "safety_weight": safety_weight,
             "slope_pct": slope_pct,
+            "atr_pct": atr_pct,
         }
 
     def _save_t11_consensus_snapshot(self, assessments: Dict[str, Dict[str, Any]]) -> None:
@@ -277,7 +297,7 @@ class TradingEngine:
         if info and not info["hold_valid"]:
             ledger = self.db.get_ledger()
             status = "CLOSED_TP" if exit_price >= entry_price else "CLOSED_SL"
-            self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="TREND_1H_EXIT")
+            self._settle_closed_position(trade, status, exit_price, ledger, outcome_reason="TREND_4H_EXIT")
             return
 
         self._ratchet_t11_stop_loss(trade, entry_price, current_sl, current_tp, exit_price, price_range, info, btc_regime)
@@ -332,12 +352,11 @@ class TradingEngine:
     ) -> None:
         sl_pct = T11_BEAR_HARD_SL_PCT if btc_regime == "QUEDA" else T11_HARD_SL_PCT
         hard_floor = entry_price * (1.0 - sl_pct / 100.0)
-        ema_floor = float(info["ema50"]) * 0.99 if (info and info.get("ema50", 0) > 0) else 0.0
         peak_high = max(float(price_range.get("high", current_price)), current_price)
         gain_pct = ((peak_high - entry_price) / entry_price) * 100.0 if entry_price > 0 else 0.0
         trail_floor = peak_high * (1.0 - T11_TRAIL_DIST_PCT / 100.0) if gain_pct >= T11_TRAIL_TRIGGER_PCT else 0.0
 
-        candidate = max(current_sl, hard_floor, ema_floor, trail_floor)
+        candidate = max(current_sl, hard_floor, trail_floor)
         max_safe_stop = current_price * 0.995
         new_sl = _round_price_dynamic(min(candidate, max_safe_stop))
         if new_sl <= current_sl:
@@ -372,10 +391,15 @@ class TradingEngine:
         free_cash = max(0.0, float(ledger["trading_balance"]) - locked_usd)
         slot_target = round((float(ledger["trading_balance"]) / T11_MAX_SLOTS) * slot_mult, 2)
 
+        cooldown_symbols = (
+            self.db.get_symbols_in_loss_cooldown(T11_LOSS_COOLDOWN_MINUTES)
+            | self.db.get_recently_closed_symbols(T11_RECENT_CLOSE_COOLDOWN_MINUTES)
+        )
         candidates = [
             info for sym, info in assessments.items()
             if info["entry_confirmed"]
             and sym not in open_symbols
+            and sym not in cooldown_symbols
             and (not is_bear or float(info.get("slope_pct", 0.0)) >= T11_BEAR_MIN_SLOPE_PCT)
         ]
         if is_bear and not candidates:
@@ -398,9 +422,10 @@ class TradingEngine:
     def _execute_t11_buy(self, info: Dict[str, Any], alloc_usd: float, regime_reason: str, is_bear: bool = False) -> None:
         symbol = info["symbol"]
         entry_price = float(info["price"])
-        sl_pct = T11_BEAR_HARD_SL_PCT if is_bear else T11_HARD_SL_PCT
-        hard_sl = entry_price * (1.0 - sl_pct / 100.0)
-        stop_loss = _round_price_dynamic(max(float(info["ema50"]) * 0.99, hard_sl))
+        hard_sl_pct = T11_BEAR_HARD_SL_PCT if is_bear else T11_HARD_SL_PCT
+        atr_pct = float(info.get("atr_pct", T11_CALM_ATR_PCT))
+        sl_dist_pct = min(hard_sl_pct, max(T11_MIN_SL_PCT, 2.5 * atr_pct))
+        stop_loss = _round_price_dynamic(entry_price * (1.0 - sl_dist_pct / 100.0))
         take_profit = _round_price_dynamic(entry_price * (1.0 + T11_TP_PCT / 100.0))
         qty = self.risk_agent.calculate_position_size(alloc_usd, entry_price, 0.0)
         if qty <= 0:
@@ -430,7 +455,7 @@ class TradingEngine:
             tp_price=take_profit,
             is_simulated=self.exchange.simulation_mode,
             tech_reason=info["reason"],
-            sent_reason="Estratégia T11 (Tendência 1h pura, sem IA).",
+            sent_reason="Estratégia T11 MTF (Tendência 4h + Entrada 1h, sem IA).",
             prev_portfolio_total=total_portfolio,
             current_portfolio_total=total_portfolio,
             invested_total=invested_usd,
